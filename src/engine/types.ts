@@ -41,6 +41,11 @@ export interface FreshnessSummary {
   statusReason: string;
   lastFetchedAt: string | null;
   latestBarOverall: string | null;
+  expectedClosedBar?: string | null;
+  unclosedBarsDropped?: number;
+  dataSources?: Record<string, string>;
+  schedulerEnabled?: boolean;
+  nextScheduledCheckAt?: string | null;
   byClass: Record<
     string,
     {
@@ -48,6 +53,7 @@ export interface FreshnessSummary {
       latestBarTime: string | null;
       latestMarketTime: string | null;
       lastFetchedAt: string | null;
+      sourceLabel?: string;
     }
   >;
 }
@@ -118,6 +124,9 @@ export interface SignalRecord {
   position_pct: number;
   reasons: string[];
   regime: string;
+  selected?: boolean;
+  skipReason?: string | null;
+  isClosedBar?: boolean;
   created_at?: string;
   cryptoFutures?: CryptoFuturesContractMeta | null;
 }
@@ -209,6 +218,8 @@ export interface AppConfig {
     commodity_cost_bps: number;
     crypto_cost_bps: number;
     crypto_futures_cost_bps: number;
+    short_borrow_bps_per_day?: number;
+    crypto_funding_bps_per_day?: number;
     walk_forward_train_days: number;
     walk_forward_test_days: number;
   };
@@ -252,6 +263,9 @@ export interface BacktestTrade {
   net_return_pct: number;
   r_multiple: number;
   holding_days: number;
+  gap_filled?: boolean;
+  fees_pct?: number;
+  carry_cost_pct?: number;
 }
 
 export interface BacktestSummary {
@@ -288,4 +302,213 @@ export interface BacktestSummary {
     passed: boolean;
     note: string;
   };
+  realismStats?: {
+    gapEventsCount: number;
+    totalFeesPct: number;
+    totalCarryCostPct: number;
+  };
 }
+
+export type CustomTimeMode = 'rolling_checkpoints' | 'specific_dates' | 'trade_dates';
+
+export interface SelectedTradeSpec {
+  id: string;
+  symbol: string;
+  name?: string;
+  asset_class?: AssetClass;
+  direction: 'long' | 'short';
+  entryDate?: string;
+  stopAtrMult?: number;
+  targetRMultiple?: number;
+  holdBars?: number;
+  cryptoVenue?: CryptoTradingMode;
+  leverage?: number;
+  sourceView?: string;
+}
+
+export interface CustomBacktestParams {
+  trades: SelectedTradeSpec[];
+  timeframe?: Timeframe;
+  timeMode?: CustomTimeMode;
+  lookbackMonths?: number;
+  checkpointInterval?: 'weekly' | 'biweekly' | 'monthly';
+  specificDates?: string[];
+  stopAtrMult?: number;
+  targetRMultiple?: number;
+  holdBars?: number;
+  cryptoVenue?: CryptoTradingMode;
+  cryptoLeverage?: number;
+}
+
+export interface CustomBacktestCheckpointResult {
+  checkpointDate: string;
+  regime: 'bullish' | 'bearish' | 'mixed';
+  tradesCount: number;
+  winsCount: number;
+  winRatePct: number;
+  basketReturnPct: number;
+  avgRMultiple: number;
+  passed: boolean;
+}
+
+export interface CustomBacktestSymbolStat {
+  id: string;
+  symbol: string;
+  asset_class: AssetClass;
+  direction: 'long' | 'short';
+  timesTested: number;
+  winRatePct: number;
+  avgNetReturnPct: number;
+  avgRMultiple: number;
+  bestReturnPct: number;
+  worstReturnPct: number;
+}
+
+export interface CustomBacktestOutput {
+  timeframe: Timeframe;
+  timeMode: CustomTimeMode;
+  summary: {
+    totalReturnPct: number;
+    benchmarkReturnPct: number;
+    winRatePct: number;
+    avgWinPct: number;
+    avgLossPct: number;
+    profitFactor: number;
+    sharpeRatio: number;
+    maxDrawdownPct: number;
+    totalTrades: number;
+    checkpointsTested: number;
+    checkpointsPassed: number;
+    checkpointPassRatePct: number;
+    avgHoldingBars: number;
+    gapEventsCount?: number;
+    totalFeesPct?: number;
+    totalCarryCostPct?: number;
+    peakExposurePct?: number;
+    markedToMarket?: boolean;
+  };
+  checkpoints: CustomBacktestCheckpointResult[];
+  byTrade: CustomBacktestSymbolStat[];
+  equityCurve: Array<{ date: string; strategyEquity: number; benchmarkEquity: number }>;
+  trades: BacktestTrade[];
+  warnings: string[];
+}
+
+export interface SavedTradeBasket {
+  id: number;
+  name: string;
+  trades: SelectedTradeSpec[];
+  params: Partial<CustomBacktestParams>;
+  created_at: string;
+}
+
+export interface PaperAccount {
+  id: number;
+  starting_cash: number;
+  cash: number;
+  max_portfolio_heat_pct: number;
+  max_drawdown_halt_pct: number;
+  peak_equity: number;
+  updated_at: string;
+}
+
+export interface PaperPositionRow {
+  id: number;
+  symbol: string;
+  name: string;
+  asset_class: AssetClass;
+  venue: CryptoTradingMode;
+  margin_mode: MarginMode;
+  leverage: number;
+  direction: 'long' | 'short';
+  quantity: number;
+  entry_date: string;
+  entry_price: number;
+  planned_entry_price: number | null;
+  stop_loss: number;
+  take_profit: number;
+  fees_paid: number;
+  carry_paid: number;
+  status: 'open' | 'closed';
+  exit_date: string | null;
+  exit_price: number | null;
+  exit_reason: string | null;
+  realized_pnl: number | null;
+  slippage_bps: number;
+  signal_date: string | null;
+  signal_score: number | null;
+  notes: string;
+  created_at: string;
+}
+
+export interface PaperPositionView extends PaperPositionRow {
+  markPrice: number;
+  notionalValue: number;
+  marginUsed: number;
+  unrealizedPnl: number;
+  unrealizedPnlPct: number;
+  riskToStopUsd: number;
+  riskToStopPctEquity: number;
+  liquidationPrice: number | null;
+  distanceToStopPct: number;
+  distanceToTargetPct: number;
+  alertState: 'ok' | 'stop_hit' | 'target_hit' | 'near_stop' | 'liq_risk';
+}
+
+export interface PaperAlert {
+  id: string;
+  severity: 'info' | 'warning' | 'critical';
+  symbol?: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface PortfolioSummary {
+  account: PaperAccount;
+  equity: number;
+  freeCash: number;
+  marginLocked: number;
+  grossExposure: number;
+  grossExposurePct: number;
+  unrealizedPnl: number;
+  realizedPnl: number;
+  totalReturnPct: number;
+  drawdownPct: number;
+  openHeatUsd: number;
+  openHeatPct: number;
+  circuitBreakerHalted: boolean;
+  circuitBreakerReason: string | null;
+  exposureByClass: Record<string, number>;
+  exposureByDirection: { long: number; short: number };
+  winRatePct: number;
+  closedTradesCount: number;
+  openPositions: PaperPositionView[];
+  closedPositions: PaperPositionRow[];
+  equitySnapshots: Array<{
+    date: string;
+    equity: number;
+    cash: number;
+    unrealized_pnl: number;
+    open_heat_pct: number;
+    drawdown_pct: number;
+  }>;
+  alerts: PaperAlert[];
+}
+
+export interface SignalAuditRow {
+  id: number;
+  recorded_at: string;
+  timeframe: Timeframe;
+  as_of_date: string;
+  rule_hash: string;
+  symbol: string;
+  direction: SignalDirection;
+  score: number;
+  selected: number;
+  skip_reason: string | null;
+  close: number;
+  stop_loss: number;
+  take_profit: number;
+  regime: string;
+}
+

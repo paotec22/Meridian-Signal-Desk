@@ -1,15 +1,16 @@
-import { CheckCircle2, Clock, FileText, Loader2, Moon, RefreshCw, SlidersHorizontal, Sun } from 'lucide-react';
+import { CheckCircle2, Clock, FileText, FlaskConical, Loader2, Moon, RefreshCw, SlidersHorizontal, Sun } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { BacktestView } from './components/BacktestView';
 import { ConfigDrawer } from './components/ConfigDrawer';
 import { DigestModal } from './components/DigestModal';
 import { FreshnessModal } from './components/FreshnessModal';
+import { PortfolioView } from './components/PortfolioView';
 import { ScannerView } from './components/ScannerView';
 import { SignalDetailPanel } from './components/SignalDetailPanel';
 import { TrackRecordView } from './components/TrackRecordView';
-import type { CryptoTradingMode, DashboardResponse, MarginMode, SignalRecord, Timeframe } from './types';
+import type { CryptoTradingMode, DashboardResponse, MarginMode, SelectedTradeSpec, SignalRecord, Timeframe } from './types';
 
-type NavTab = 'signals' | 'scanner' | 'backtest' | 'track-record';
+type NavTab = 'signals' | 'scanner' | 'portfolio' | 'backtest' | 'track-record';
 
 const TIMEFRAME_OPTIONS: Array<{ value: Timeframe; label: string }> = [
   { value: '1h', label: '1H' },
@@ -42,6 +43,49 @@ export default function App() {
   const [showConfig, setShowConfig] = useState(false);
   const [showDigest, setShowDigest] = useState(false);
   const [showFreshness, setShowFreshness] = useState(false);
+
+  const [backtestBasket, setBacktestBasket] = useState<SelectedTradeSpec[]>(() => {
+    try {
+      const raw = localStorage.getItem('meridian_backtest_basket');
+      return raw ? (JSON.parse(raw) as SelectedTradeSpec[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('meridian_backtest_basket', JSON.stringify(backtestBasket));
+    } catch {
+      // ignore storage errors
+    }
+  }, [backtestBasket]);
+
+  const toggleBacktestTrade = useCallback((trade: SelectedTradeSpec) => {
+    setBacktestBasket((prev) => {
+      const exists = prev.some(
+        (t) => t.id === trade.id || (t.symbol === trade.symbol && (t.entryDate ?? '') === (trade.entryDate ?? ''))
+      );
+      if (exists) {
+        return prev.filter(
+          (t) => !(t.id === trade.id || (t.symbol === trade.symbol && (t.entryDate ?? '') === (trade.entryDate ?? '')))
+        );
+      }
+      return [...prev, trade];
+    });
+  }, []);
+
+  const addBacktestTrade = useCallback((trade: SelectedTradeSpec) => {
+    setBacktestBasket((prev) => [...prev, trade]);
+  }, []);
+
+  const updateBacktestTrade = useCallback((id: string, patch: Partial<SelectedTradeSpec>) => {
+    setBacktestBasket((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  }, []);
+
+  const removeBacktestTrade = useCallback((id: string) => {
+    setBacktestBasket((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -114,7 +158,11 @@ export default function App() {
   const filteredSignals = useMemo(() => {
     const list = dashboard?.signals ?? [];
     return list
-      .filter((s) => (directionFilter === 'actionable' ? s.direction !== 'avoid' : true))
+      .filter((s) =>
+        directionFilter === 'actionable'
+          ? s.direction !== 'avoid' && s.selected !== false
+          : true
+      )
       .filter((s) => (classFilter === 'all' ? true : s.asset_class === classFilter));
   }, [dashboard?.signals, directionFilter, classFilter]);
 
@@ -151,6 +199,7 @@ export default function App() {
               [
                 ['signals', 'Daily Signals'],
                 ['scanner', 'Market Scanner'],
+                ['portfolio', 'Portfolio'],
                 ['backtest', 'Backtest Lab'],
                 ['track-record', 'Track Record'],
               ] as const
@@ -196,6 +245,7 @@ export default function App() {
           [
             ['signals', 'Daily Signals'],
             ['scanner', 'Market Scanner'],
+            ['portfolio', 'Portfolio'],
             ['backtest', 'Backtest Lab'],
             ['track-record', 'Track Record'],
           ] as const
@@ -360,6 +410,17 @@ export default function App() {
               />
             </label>
 
+            {backtestBasket.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('backtest')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 font-medium hover:bg-blue-100 dark:hover:bg-blue-900/50 whitespace-nowrap"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                Backtest ({backtestBasket.length})
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setShowFreshness(true)}
@@ -484,63 +545,155 @@ export default function App() {
                     No setups currently meet the conviction threshold under this filter. Switch to All Scored or adjust weights in Rules.
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[540px] overflow-y-auto">
-                    {filteredSignals.map((sig) => {
-                      const active = selectedSignal?.symbol === sig.symbol;
-                      const isPerp = sig.asset_class === 'crypto' && cryptoMode === 'futures';
-                      const displaySymbol = isPerp
-                        ? sig.cryptoFutures?.perpSymbol ?? `${sig.symbol.replace('-USD', '')}USDT`
-                        : sig.symbol;
-                      return (
-                        <button
-                          key={sig.symbol}
-                          type="button"
-                          onClick={() => setSelectedSymbol(sig.symbol)}
-                          className={`w-full text-left px-4 py-3 transition-colors flex items-center justify-between gap-3 ${
-                            active
-                              ? 'bg-blue-50/70 dark:bg-blue-950/30'
-                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono font-semibold text-sm text-slate-900 dark:text-slate-100">
-                                {displaySymbol}
-                              </span>
-                              <span
-                                className={`text-xs font-mono font-semibold uppercase ${
-                                  sig.direction === 'long'
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : sig.direction === 'short'
-                                    ? 'text-red-700 dark:text-red-400'
-                                    : 'text-slate-400'
-                                }`}
-                              >
-                                {sig.direction}
-                              </span>
+                  <>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[540px] overflow-y-auto">
+                      {filteredSignals.map((sig) => {
+                        const active = selectedSignal?.symbol === sig.symbol;
+                        const isPerp = sig.asset_class === 'crypto' && cryptoMode === 'futures';
+                        const displaySymbol = isPerp
+                          ? sig.cryptoFutures?.perpSymbol ?? `${sig.symbol.replace('-USD', '')}USDT`
+                          : sig.symbol;
+                        const tradeDir: 'long' | 'short' =
+                          sig.direction === 'short'
+                            ? 'short'
+                            : sig.direction === 'long'
+                            ? 'long'
+                            : sig.short_score > sig.long_score
+                            ? 'short'
+                            : 'long';
+                        const isStaged = backtestBasket.some((t) => t.symbol === sig.symbol);
+                        return (
+                          <div
+                            key={sig.symbol}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => setSelectedSymbol(sig.symbol)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelectedSymbol(sig.symbol);
+                              }
+                            }}
+                            className={`w-full text-left px-4 py-3 transition-colors flex items-center justify-between gap-3 cursor-pointer ${
+                              active
+                                ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <input
+                                type="checkbox"
+                                aria-label={`Stage ${sig.symbol} for backtest`}
+                                checked={isStaged}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={() =>
+                                  toggleBacktestTrade({
+                                    id: `${sig.symbol}:${tradeDir}`,
+                                    symbol: sig.symbol,
+                                    name: sig.name,
+                                    asset_class: sig.asset_class,
+                                    direction: tradeDir,
+                                    entryDate: sig.date,
+                                    cryptoVenue: sig.asset_class === 'crypto' ? cryptoMode : 'spot',
+                                    leverage: sig.asset_class === 'crypto' && cryptoMode === 'futures' ? cryptoLeverage : 1,
+                                    sourceView: 'Daily Signals',
+                                  })
+                                }
+                                className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 focus:ring-blue-600 cursor-pointer shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono font-semibold text-sm text-slate-900 dark:text-slate-100">
+                                    {displaySymbol}
+                                  </span>
+                                  <span
+                                    className={`text-xs font-mono font-semibold uppercase ${
+                                      sig.direction === 'long'
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : sig.direction === 'short'
+                                        ? 'text-red-700 dark:text-red-400'
+                                        : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {sig.direction}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
+                                  {sig.name} ·{' '}
+                                  {isPerp ? `${cryptoLeverage}× Perp` : <span className="capitalize">{sig.asset_class}</span>}
+                                  {isPerp && sig.cryptoFutures
+                                    ? ` · Fund ${sig.cryptoFutures.fundingRatePct >= 0 ? '+' : ''}${sig.cryptoFutures.fundingRatePct.toFixed(4)}%`
+                                    : ''}
+                                  {directionFilter === 'all' && sig.selected === false && sig.skipReason
+                                    ? ` · Skipped: ${sig.skipReason}`
+                                    : ''}
+                                </div>
+                              </div>
                             </div>
-                            <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
-                              {sig.name} ·{' '}
-                              {isPerp ? `${cryptoLeverage}× Perp` : <span className="capitalize">{sig.asset_class}</span>}
-                              {isPerp && sig.cryptoFutures
-                                ? ` · Fund ${sig.cryptoFutures.fundingRatePct >= 0 ? '+' : ''}${sig.cryptoFutures.fundingRatePct.toFixed(4)}%`
-                                : ''}
-                            </div>
-                          </div>
 
-                          <div className="text-right font-mono tabular-nums shrink-0">
-                            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {sig.score}
-                              <span className="text-[11px] font-normal text-slate-400">/100</span>
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                              R:R {sig.risk_reward.toFixed(1)} · {sig.position_pct}%
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                {sig.score}
+                                <span className="text-[11px] font-normal text-slate-400">/100</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                R:R {sig.risk_reward.toFixed(1)} · {sig.position_pct}%
+                              </div>
                             </div>
                           </div>
+                        );
+                      })}
+                    </div>
+                    <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {backtestBasket.length === 0
+                          ? 'Tick boxes above to test multiple trades across time'
+                          : `${backtestBasket.length} trade${backtestBasket.length === 1 ? '' : 's'} selected for backtest`}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const visibleSpecs: SelectedTradeSpec[] = filteredSignals.slice(0, 8).map((sig) => {
+                              const dir: 'long' | 'short' =
+                                sig.direction === 'short'
+                                  ? 'short'
+                                  : sig.direction === 'long'
+                                  ? 'long'
+                                  : sig.short_score > sig.long_score
+                                  ? 'short'
+                                  : 'long';
+                              return {
+                                id: `${sig.symbol}:${dir}`,
+                                symbol: sig.symbol,
+                                name: sig.name,
+                                asset_class: sig.asset_class,
+                                direction: dir,
+                                entryDate: sig.date,
+                                cryptoVenue: sig.asset_class === 'crypto' ? cryptoMode : 'spot',
+                                leverage: sig.asset_class === 'crypto' && cryptoMode === 'futures' ? cryptoLeverage : 1,
+                                sourceView: 'Daily Signals',
+                              };
+                            });
+                            setBacktestBasket(visibleSpecs);
+                          }}
+                          className="text-slate-700 dark:text-slate-300 hover:underline font-medium"
+                        >
+                          Select All Visible
                         </button>
-                      );
-                    })}
-                  </div>
+                        {backtestBasket.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('backtest')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-700 text-white hover:bg-blue-800 font-medium"
+                          >
+                            <FlaskConical className="w-3 h-3" />
+                            Run Backtest
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
 
@@ -611,6 +764,8 @@ export default function App() {
                   onChangeCryptoMode={setCryptoMode}
                   onChangeLeverage={setCryptoLeverage}
                   onChangeMarginMode={setMarginMode}
+                  isInBacktestBasket={backtestBasket.some((t) => t.symbol === selectedSignal.symbol)}
+                  onToggleBacktestTrade={toggleBacktestTrade}
                 />
               ) : (
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-12 text-center text-sm text-slate-500">
@@ -631,11 +786,31 @@ export default function App() {
             onChangeCryptoMode={setCryptoMode}
             onChangeLeverage={setCryptoLeverage}
             onChangeMarginMode={setMarginMode}
+            backtestBasket={backtestBasket}
+            onToggleBacktestTrade={toggleBacktestTrade}
+            onOpenBacktest={() => setActiveTab('backtest')}
           />
+        ) : activeTab === 'portfolio' ? (
+          <PortfolioView />
         ) : activeTab === 'backtest' ? (
-          <BacktestView />
+          <BacktestView
+            selectedTrades={backtestBasket}
+            onAddTrade={addBacktestTrade}
+            onUpdateTrade={updateBacktestTrade}
+            onRemoveTrade={removeBacktestTrade}
+            onReplaceTrades={setBacktestBasket}
+            onClearTrades={() => setBacktestBasket([])}
+            actionableSignals={dashboard?.signals ?? []}
+            defaultTimeframe={timeframe}
+            defaultCryptoMode={cryptoMode}
+            defaultCryptoLeverage={cryptoLeverage}
+          />
         ) : (
-          <TrackRecordView />
+          <TrackRecordView
+            backtestBasket={backtestBasket}
+            onToggleBacktestTrade={toggleBacktestTrade}
+            onOpenBacktest={() => setActiveTab('backtest')}
+          />
         )}
       </main>
 

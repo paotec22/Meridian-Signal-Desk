@@ -1,6 +1,13 @@
-import { ArrowDown, ArrowUp, Search } from 'lucide-react';
+import { ArrowDown, ArrowUp, FlaskConical, Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import type { CryptoTradingMode, MarginMode, ScannerRow, SignalRecord, Timeframe } from '../types';
+import type {
+  CryptoTradingMode,
+  MarginMode,
+  ScannerRow,
+  SelectedTradeSpec,
+  SignalRecord,
+  Timeframe,
+} from '../types';
 import { SignalDetailPanel } from './SignalDetailPanel';
 
 interface Props {
@@ -14,6 +21,9 @@ interface Props {
   onChangeCryptoMode?: (mode: CryptoTradingMode) => void;
   onChangeLeverage?: (lev: number) => void;
   onChangeMarginMode?: (mode: MarginMode) => void;
+  backtestBasket: SelectedTradeSpec[];
+  onToggleBacktestTrade: (trade: SelectedTradeSpec) => void;
+  onOpenBacktest: () => void;
 }
 
 type SortKey = 'score' | 'rsi_14' | 'adx_14' | 'ret_3m' | 'rel_strength' | 'vol_ratio_20' | 'symbol';
@@ -29,6 +39,9 @@ export function ScannerView({
   onChangeCryptoMode,
   onChangeLeverage,
   onChangeMarginMode,
+  backtestBasket,
+  onToggleBacktestTrade,
+  onOpenBacktest,
 }: Props) {
   const [rows, setRows] = useState<ScannerRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -124,21 +137,34 @@ export function ScannerView({
           />
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
-          {(['all', 'stock', 'commodity', 'crypto'] as const).map((cls) => (
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
+            {(['all', 'stock', 'commodity', 'crypto'] as const).map((cls) => (
+              <button
+                key={cls}
+                type="button"
+                onClick={() => setClassFilter(cls)}
+                className={`px-3 py-1 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap ${
+                  classFilter === cls
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {cls === 'all' ? `All (${rows.length})` : cls === 'crypto' && cryptoMode === 'futures' ? 'Crypto Perps' : cls}
+              </button>
+            ))}
+          </div>
+
+          {backtestBasket.length > 0 && (
             <button
-              key={cls}
               type="button"
-              onClick={() => setClassFilter(cls)}
-              className={`px-3 py-1 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap ${
-                classFilter === cls
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
+              onClick={onOpenBacktest}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap"
             >
-              {cls === 'all' ? `All (${rows.length})` : cls === 'crypto' && cryptoMode === 'futures' ? 'Crypto Perps' : cls}
+              <FlaskConical className="w-3.5 h-3.5" />
+              Backtest {backtestBasket.length} Selected
             </button>
-          ))}
+          )}
         </div>
       </div>
 
@@ -150,6 +176,7 @@ export function ScannerView({
             <table className="w-full text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-left">
+                  <th className="pl-4 pr-2 py-2.5 font-medium w-8">Test</th>
                   <th className="px-4 py-2.5 font-medium">
                     <button type="button" onClick={() => toggleSort('symbol')} className="inline-flex items-center gap-1">
                       Asset {sortKey === 'symbol' && (sortAsc ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />)}
@@ -201,6 +228,15 @@ export function ScannerView({
                   const displaySymbol = isPerp
                     ? r.cryptoFutures?.perpSymbol ?? `${r.symbol.replace('-USD', '')}USDT`
                     : r.symbol;
+                  const tradeDir: 'long' | 'short' =
+                    r.direction === 'short'
+                      ? 'short'
+                      : r.direction === 'long'
+                      ? 'long'
+                      : r.short_score > r.long_score
+                      ? 'short'
+                      : 'long';
+                  const isStaged = backtestBasket.some((t) => t.symbol === r.symbol);
                   return (
                     <tr
                       key={r.symbol}
@@ -211,6 +247,32 @@ export function ScannerView({
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                       }`}
                     >
+                      <td
+                        className="pl-4 pr-2 py-2.5"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${r.symbol} for backtest`}
+                          checked={isStaged}
+                          onChange={() =>
+                            onToggleBacktestTrade({
+                              id: `${r.symbol}:${tradeDir}`,
+                              symbol: r.symbol,
+                              name: r.name,
+                              asset_class: r.asset_class,
+                              direction: tradeDir,
+                              entryDate: r.date,
+                              cryptoVenue: r.asset_class === 'crypto' ? cryptoMode : 'spot',
+                              leverage: r.asset_class === 'crypto' && cryptoMode === 'futures' ? cryptoLeverage : 1,
+                              sourceView: 'Scanner',
+                            })
+                          }
+                          className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                        />
+                      </td>
                       <td className="px-4 py-2.5">
                         <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                           {displaySymbol}
@@ -297,6 +359,8 @@ export function ScannerView({
           onChangeCryptoMode={onChangeCryptoMode}
           onChangeLeverage={onChangeLeverage}
           onChangeMarginMode={onChangeMarginMode}
+          isInBacktestBasket={backtestBasket.some((t) => t.symbol === selectedAsSignal.symbol)}
+          onToggleBacktestTrade={onToggleBacktestTrade}
         />
       )}
     </div>

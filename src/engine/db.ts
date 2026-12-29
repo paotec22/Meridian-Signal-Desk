@@ -1,7 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { AssetClass, AssetRow, IndicatorRow, PriceBar, Timeframe } from './types.ts';
+import type {
+  AssetClass,
+  AssetRow,
+  CustomBacktestParams,
+  IndicatorRow,
+  PaperAccount,
+  PriceBar,
+  SavedTradeBasket,
+  SelectedTradeSpec,
+  SignalAuditRow,
+  SignalDirection,
+  Timeframe,
+} from './types.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'signals.db');
@@ -203,6 +215,83 @@ function initSchema(db: DatabaseSync): void {
       equity_curve_json TEXT NOT NULL,
       trades_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS saved_trade_baskets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      trades_json TEXT NOT NULL,
+      params_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_account (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      starting_cash REAL NOT NULL,
+      cash REAL NOT NULL,
+      max_portfolio_heat_pct REAL NOT NULL DEFAULT 6.0,
+      max_drawdown_halt_pct REAL NOT NULL DEFAULT 15.0,
+      peak_equity REAL NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_positions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      name TEXT NOT NULL,
+      asset_class TEXT NOT NULL,
+      venue TEXT NOT NULL DEFAULT 'spot',
+      margin_mode TEXT NOT NULL DEFAULT 'isolated',
+      leverage REAL NOT NULL DEFAULT 1,
+      direction TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      entry_date TEXT NOT NULL,
+      entry_price REAL NOT NULL,
+      planned_entry_price REAL,
+      stop_loss REAL NOT NULL,
+      take_profit REAL NOT NULL,
+      fees_paid REAL NOT NULL DEFAULT 0,
+      carry_paid REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open',
+      exit_date TEXT,
+      exit_price REAL,
+      exit_reason TEXT,
+      realized_pnl REAL,
+      slippage_bps REAL NOT NULL DEFAULT 0,
+      signal_date TEXT,
+      signal_score REAL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_paper_positions_status ON paper_positions(status);
+
+    CREATE TABLE IF NOT EXISTS paper_equity_snapshots (
+      date TEXT PRIMARY KEY,
+      equity REAL NOT NULL,
+      cash REAL NOT NULL,
+      unrealized_pnl REAL NOT NULL,
+      open_heat_pct REAL NOT NULL,
+      drawdown_pct REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS signal_audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      recorded_at TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      as_of_date TEXT NOT NULL,
+      rule_hash TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      score REAL NOT NULL,
+      selected INTEGER NOT NULL,
+      skip_reason TEXT,
+      close REAL NOT NULL,
+      stop_loss REAL NOT NULL,
+      take_profit REAL NOT NULL,
+      regime TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_audit_log_date ON signal_audit_log(timeframe, as_of_date, id DESC);
   `);
 }
 
@@ -413,4 +502,151 @@ export function upsertAssetFreshness(
       fetched_at = excluded.fetched_at,
       bar_count = excluded.bar_count
   `).run(assetId, timeframe, lastBarTime, marketTime, fetchedAt, barCount);
+}
+
+export function getIndicatorsForAsset(assetId: number, timeframe: Timeframe): IndicatorRow[] {
+  const db = getDb();
+  if (timeframe === '1d') {
+    return db
+      .prepare('SELECT * FROM indicators_daily WHERE asset_id = ? ORDER BY date ASC')
+      .all(assetId) as unknown as IndicatorRow[];
+  }
+  return db
+    .prepare('SELECT * FROM indicators_tf WHERE asset_id = ? AND timeframe = ? ORDER BY date ASC')
+    .all(assetId, timeframe) as unknown as IndicatorRow[];
+}
+
+export function listSavedTradeBaskets(): SavedTradeBasket[] {
+  const db = getDb();
+  const rows = db
+    .prepare('SELECT id, name, trades_json, params_json, created_at FROM saved_trade_baskets ORDER BY id DESC LIMIT 30')
+    .all() as Array<{
+    id: number;
+    name: string;
+    trades_json: string;
+    params_json: string;
+    created_at: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    trades: JSON.parse(r.trades_json) as SelectedTradeSpec[],
+    params: JSON.parse(r.params_json || '{}') as Partial<CustomBacktestParams>,
+    created_at: r.created_at,
+  }));
+}
+
+export function saveTradeBasket(
+  name: string,
+  trades: SelectedTradeSpec[],
+  params: Partial<CustomBacktestParams> = {}
+): SavedTradeBasket {
+  const db = getDb();
+  const info = db
+    .prepare('INSERT INTO saved_trade_baskets (name, trades_json, params_json) VALUES (?, ?, ?)')
+    .run(name.trim(), JSON.stringify(trades), JSON.stringify(params));
+  const row = db
+    .prepare('SELECT id, name, trades_json, params_json, created_at FROM saved_trade_baskets WHERE id = ?')
+    .get(info.lastInsertRowid) as {
+    id: number;
+    name: string;
+    trades_json: string;
+    params_json: string;
+    created_at: string;
+  };
+  return {
+    id: row.id,
+    name: row.name,
+    trades: JSON.parse(row.trades_json) as SelectedTradeSpec[],
+    params: JSON.parse(row.params_json || '{}') as Partial<CustomBacktestParams>,
+    created_at: row.created_at,
+  };
+}
+
+export function deleteSavedTradeBasket(id: number): void {
+  const db = getDb();
+  db.prepare('DELETE FROM saved_trade_baskets WHERE id = ?').run(id);
+}
+
+export function ensurePaperAccount(defaultEquity = 25000): PaperAccount {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM paper_account WHERE id = 1').get() as unknown as PaperAccount | undefined;
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO paper_account (id, starting_cash, cash, max_portfolio_heat_pct, max_drawdown_halt_pct, peak_equity, updated_at)
+    VALUES (1, ?, ?, 6.0, 15.0, ?, ?)
+  `).run(defaultEquity, defaultEquity, defaultEquity, now);
+  return db.prepare('SELECT * FROM paper_account WHERE id = 1').get() as unknown as PaperAccount;
+}
+
+export function recordSignalAuditLog(
+  timeframe: Timeframe,
+  asOfDate: string,
+  ruleHash: string,
+  rows: Array<{
+    symbol: string;
+    direction: SignalDirection;
+    score: number;
+    selected: boolean;
+    skipReason?: string | null;
+    close: number;
+    stop_loss: number;
+    take_profit: number;
+    regime: string;
+  }>
+): number {
+  if (rows.length === 0) return 0;
+  const db = getDb();
+  // Deduplicate exact same (timeframe, as_of_date, rule_hash) snapshot so routine refreshes don't spam identical rows
+  const exists = db
+    .prepare('SELECT COUNT(*) as c FROM signal_audit_log WHERE timeframe = ? AND as_of_date = ? AND rule_hash = ?')
+    .get(timeframe, asOfDate, ruleHash) as { c: number };
+  if (exists.c > 0) return 0;
+
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    INSERT INTO signal_audit_log (
+      recorded_at, timeframe, as_of_date, rule_hash, symbol, direction,
+      score, selected, skip_reason, close, stop_loss, take_profit, regime
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    for (const r of rows) {
+      stmt.run(
+        now,
+        timeframe,
+        asOfDate,
+        ruleHash,
+        r.symbol,
+        r.direction,
+        r.score,
+        r.selected ? 1 : 0,
+        r.skipReason ?? null,
+        r.close,
+        r.stop_loss,
+        r.take_profit,
+        r.regime
+      );
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+  return rows.length;
+}
+
+export function listSignalAuditLog(limit = 150, timeframe?: Timeframe): SignalAuditRow[] {
+  const db = getDb();
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  if (timeframe) {
+    return db
+      .prepare('SELECT * FROM signal_audit_log WHERE timeframe = ? ORDER BY id DESC LIMIT ?')
+      .all(timeframe, safeLimit) as unknown as SignalAuditRow[];
+  }
+  return db
+    .prepare('SELECT * FROM signal_audit_log ORDER BY id DESC LIMIT ?')
+    .all(safeLimit) as unknown as SignalAuditRow[];
 }

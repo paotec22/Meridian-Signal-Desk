@@ -87,6 +87,13 @@ export function FreshnessModal({ timeframe, onClose, onRefreshNow, refreshing }:
                   <div className="text-slate-500 font-mono tabular-nums">
                     Server Clock: {fmtIso(serverTime)}
                   </div>
+                  <div className="text-slate-500 font-mono tabular-nums">
+                    Expected Closed Bar: {freshness.expectedClosedBar ?? '—'} · Forming Bars Dropped: {freshness.unclosedBarsDropped ?? 0}
+                  </div>
+                  <div className="text-slate-500 font-mono tabular-nums">
+                    Auto-Check Scheduler: {freshness.schedulerEnabled ? 'Active (every 15m)' : 'Manual'}
+                    {freshness.nextScheduledCheckAt ? ` · next ${fmtIso(freshness.nextScheduledCheckAt)}` : ''}
+                  </div>
                 </div>
 
                 <button
@@ -105,16 +112,16 @@ export function FreshnessModal({ timeframe, onClose, onRefreshNow, refreshing }:
 
               <div>
                 <h3 className="font-semibold text-slate-900 dark:text-slate-100 mb-2">
-                  Latest Market Bars by Asset Class
+                  Latest Closed Market Bars &amp; Data Feed Provenance
                 </h3>
                 <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
                   <table className="w-full text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-left bg-slate-50 dark:bg-slate-950">
                         <th className="px-3 py-2 font-medium">Asset Class</th>
+                        <th className="px-3 py-2 font-medium">Active Feed</th>
                         <th className="px-3 py-2 font-medium text-right">Symbols</th>
-                        <th className="px-3 py-2 font-medium">Latest Candle</th>
-                        <th className="px-3 py-2 font-medium">Exchange Quote Time</th>
+                        <th className="px-3 py-2 font-medium">Latest Closed Bar</th>
                         <th className="px-3 py-2 font-medium">Last Fetched</th>
                       </tr>
                     </thead>
@@ -124,12 +131,12 @@ export function FreshnessModal({ timeframe, onClose, onRefreshNow, refreshing }:
                           <td className="px-3 py-2 font-sans capitalize font-medium text-slate-900 dark:text-slate-100">
                             {cls}
                           </td>
+                          <td className="px-3 py-2 font-sans text-slate-600 dark:text-slate-300">
+                            {info.sourceLabel ?? freshness.dataSources?.[cls] ?? 'Yahoo Finance (Unofficial)'}
+                          </td>
                           <td className="px-3 py-2 text-right">{info.assetsCount}</td>
                           <td className="px-3 py-2 text-slate-800 dark:text-slate-200">
                             {info.latestBarTime ?? '—'}
-                          </td>
-                          <td className="px-3 py-2 text-slate-600 dark:text-slate-400">
-                            {fmtIso(info.latestMarketTime)}
                           </td>
                           <td className="px-3 py-2 text-slate-600 dark:text-slate-400">
                             {fmtIso(info.lastFetchedAt)}
@@ -140,7 +147,7 @@ export function FreshnessModal({ timeframe, onClose, onRefreshNow, refreshing }:
                   </table>
                 </div>
                 <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-                  Note: Crypto trades 24/7 and Futures trade ~23h/day, while US Equities update during regular market hours (09:30–16:00 ET).
+                  Only completed candles are stored and scored. Set ALPACA_API_KEY and ALPACA_SECRET_KEY in server environment variables to switch US equities from Yahoo Finance to licensed Alpaca Market Data.
                 </p>
               </div>
 

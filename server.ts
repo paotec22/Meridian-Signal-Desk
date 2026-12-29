@@ -4,9 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { analyzeSignalWithGemini } from './src/engine/ai.ts';
-import { runBacktest } from './src/engine/backtest.ts';
+import { runBacktest, runCustomTradesBacktest } from './src/engine/backtest.ts';
 import { loadConfig, updateConfig } from './src/engine/config.ts';
-import { getDb, upsertAsset } from './src/engine/db.ts';
+import {
+  deleteSavedTradeBasket,
+  getDb,
+  listSavedTradeBaskets,
+  listSignalAuditLog,
+  saveTradeBasket,
+  upsertAsset,
+} from './src/engine/db.ts';
 import { recomputeAllIndicators } from './src/engine/indicators.ts';
 import {
   fetchBinancePerpTelemetryMap,
@@ -16,7 +23,23 @@ import {
   toPerpSymbol,
 } from './src/engine/ingestion.ts';
 import { evaluateSignalOutcomes } from './src/engine/outcomes.ts';
-import { ensureInitialDataReady, hasTimeframeData, isPipelineRunning, runDailyPipeline } from './src/engine/pipeline.ts';
+import {
+  ensureInitialDataReady,
+  hasTimeframeData,
+  isPipelineRunning,
+  runDailyPipeline,
+  startBackgroundScheduler,
+  stopBackgroundScheduler,
+} from './src/engine/pipeline.ts';
+import {
+  closePaperPosition,
+  deletePaperPosition,
+  getPortfolioSummary,
+  openPaperPosition,
+  resetPaperAccount,
+  updatePaperPosition,
+  updatePaperSettings,
+} from './src/engine/portfolio.ts';
 import { formatMorningDigest, sendTelegramDigest } from './src/engine/reporting.ts';
 import { computeCorrelationMatrix } from './src/engine/risk.ts';
 import { generateDailySignals, getMarketRegime } from './src/engine/signals.ts';
@@ -58,6 +81,7 @@ async function startServer() {
   ensureInitialDataReady().catch((err) => {
     console.error('Initial pipeline bootstrap error:', err);
   });
+  startBackgroundScheduler();
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, pipelineRunning: isPipelineRunning(), serverTime: new Date().toISOString() });
@@ -434,6 +458,69 @@ async function startServer() {
     }
   });
 
+  app.post('/api/backtest/custom', async (req, res) => {
+    try {
+      const timeframe = parseTimeframe(req.body?.timeframe);
+      if (!hasTimeframeData(timeframe) && !isPipelineRunning()) {
+        await runDailyPipeline(2, timeframe);
+      }
+      const result = runCustomTradesBacktest({
+        trades: Array.isArray(req.body?.trades) ? req.body.trades : [],
+        timeframe,
+        timeMode:
+          req.body?.timeMode === 'specific_dates' || req.body?.timeMode === 'trade_dates'
+            ? req.body.timeMode
+            : 'rolling_checkpoints',
+        lookbackMonths: req.body?.lookbackMonths != null ? Number(req.body.lookbackMonths) : 6,
+        checkpointInterval:
+          req.body?.checkpointInterval === 'weekly' || req.body?.checkpointInterval === 'monthly'
+            ? req.body.checkpointInterval
+            : 'biweekly',
+        specificDates: Array.isArray(req.body?.specificDates) ? req.body.specificDates : [],
+        stopAtrMult: req.body?.stopAtrMult != null ? Number(req.body.stopAtrMult) : undefined,
+        targetRMultiple: req.body?.targetRMultiple != null ? Number(req.body.targetRMultiple) : undefined,
+        holdBars: req.body?.holdBars != null ? Number(req.body.holdBars) : undefined,
+        cryptoVenue: req.body?.cryptoVenue === 'futures' ? 'futures' : 'spot',
+        cryptoLeverage: req.body?.cryptoLeverage != null ? Number(req.body.cryptoLeverage) : undefined,
+      });
+      res.json({ ready: true, createdAt: new Date().toISOString(), ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Custom backtest failed' });
+    }
+  });
+
+  app.get('/api/backtest/baskets', (_req, res) => {
+    try {
+      res.json({ baskets: listSavedTradeBaskets() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list baskets' });
+    }
+  });
+
+  app.post('/api/backtest/baskets', (req, res) => {
+    try {
+      const name = String(req.body?.name ?? '').trim();
+      const trades = Array.isArray(req.body?.trades) ? req.body.trades : [];
+      if (!name) return res.status(400).json({ error: 'Basket name is required' });
+      if (trades.length === 0) return res.status(400).json({ error: 'Select at least one trade to save' });
+      const basket = saveTradeBasket(name, trades, req.body?.params ?? {});
+      res.json({ basket, baskets: listSavedTradeBaskets() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save basket' });
+    }
+  });
+
+  app.delete('/api/backtest/baskets/:id', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid basket ID' });
+      deleteSavedTradeBasket(id);
+      res.json({ ok: true, baskets: listSavedTradeBaskets() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete basket' });
+    }
+  });
+
   app.get('/api/outcomes', (_req, res) => {
     try {
       const db = getDb();
@@ -470,6 +557,122 @@ async function startServer() {
       res.json({ outcomes, stats });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to evaluate outcomes' });
+    }
+  });
+
+  app.get('/api/audit/signals', (req, res) => {
+    try {
+      const limit = Math.max(1, Math.min(400, Number(req.query.limit ?? 150)));
+      const tfParam = req.query.timeframe ? parseTimeframe(req.query.timeframe) : undefined;
+      res.json({ entries: listSignalAuditLog(limit, tfParam) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load signal audit log' });
+    }
+  });
+
+  app.get('/api/portfolio', async (_req, res) => {
+    try {
+      const portfolio = await getPortfolioSummary(true);
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load portfolio' });
+    }
+  });
+
+  app.post('/api/portfolio/positions', async (req, res) => {
+    try {
+      const rawClass = String(req.body?.asset_class ?? 'stock');
+      const assetClass: AssetClass =
+        rawClass === 'crypto' || rawClass === 'commodity' ? rawClass : 'stock';
+      const direction = req.body?.direction === 'short' ? 'short' : 'long';
+      const venue = req.body?.venue === 'futures' ? 'futures' : 'spot';
+      const result = await openPaperPosition({
+        symbol: String(req.body?.symbol ?? ''),
+        name: req.body?.name != null ? String(req.body.name) : undefined,
+        asset_class: assetClass,
+        venue,
+        margin_mode: parseMarginMode(req.body?.margin_mode),
+        leverage: req.body?.leverage != null ? Number(req.body.leverage) : 1,
+        direction,
+        quantity: Number(req.body?.quantity),
+        entry_price: Number(req.body?.entry_price),
+        planned_entry_price:
+          req.body?.planned_entry_price != null ? Number(req.body.planned_entry_price) : null,
+        stop_loss: Number(req.body?.stop_loss),
+        take_profit: Number(req.body?.take_profit),
+        signal_date: req.body?.signal_date != null ? String(req.body.signal_date) : null,
+        signal_score: req.body?.signal_score != null ? Number(req.body.signal_score) : null,
+        notes: req.body?.notes != null ? String(req.body.notes) : '',
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to open paper position' });
+    }
+  });
+
+  app.post('/api/portfolio/positions/:id/close', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid position ID' });
+      const exitPrice =
+        req.body?.exit_price != null && req.body.exit_price !== '' ? Number(req.body.exit_price) : undefined;
+      const reason = String(req.body?.exit_reason ?? 'manual');
+      const notes = req.body?.notes != null ? String(req.body.notes) : undefined;
+      const result = await closePaperPosition(id, exitPrice, reason, notes);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to close position' });
+    }
+  });
+
+  app.patch('/api/portfolio/positions/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid position ID' });
+      const portfolio = await updatePaperPosition(id, {
+        stop_loss: req.body?.stop_loss != null ? Number(req.body.stop_loss) : undefined,
+        take_profit: req.body?.take_profit != null ? Number(req.body.take_profit) : undefined,
+        notes: req.body?.notes != null ? String(req.body.notes) : undefined,
+      });
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update position' });
+    }
+  });
+
+  app.delete('/api/portfolio/positions/:id', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid position ID' });
+      const portfolio = await deletePaperPosition(id);
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete position' });
+    }
+  });
+
+  app.put('/api/portfolio/settings', async (req, res) => {
+    try {
+      const portfolio = await updatePaperSettings({
+        max_portfolio_heat_pct:
+          req.body?.max_portfolio_heat_pct != null ? Number(req.body.max_portfolio_heat_pct) : undefined,
+        max_drawdown_halt_pct:
+          req.body?.max_drawdown_halt_pct != null ? Number(req.body.max_drawdown_halt_pct) : undefined,
+      });
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update risk guardrails' });
+    }
+  });
+
+  app.post('/api/portfolio/reset', async (req, res) => {
+    try {
+      const startingCash =
+        req.body?.starting_cash != null ? Number(req.body.starting_cash) : undefined;
+      const portfolio = await resetPaperAccount(startingCash);
+      res.json({ portfolio });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reset paper account' });
     }
   });
 
@@ -605,9 +808,16 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Meridian Signal Desk listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = () => {
+    stopBackgroundScheduler();
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {

@@ -67,6 +67,8 @@ backtest:
   commodity_cost_bps: 6
   crypto_cost_bps: 15
   crypto_futures_cost_bps: 5
+  short_borrow_bps_per_day: 1.2
+  crypto_funding_bps_per_day: 3.0
   walk_forward_train_days: 252
   walk_forward_test_days: 126
 

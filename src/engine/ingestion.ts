@@ -10,14 +10,140 @@ export interface ValidationResult {
 export interface FetchResult {
   bars: PriceBar[];
   marketTime: string | null;
+  sourceLabel?: string;
+  unclosedDropped?: number;
 }
 
 export interface DataSource {
   name: string;
+  label: string;
   fetchBars(asset: AssetRow, timeframe: Timeframe, rangeYears?: number): Promise<FetchResult>;
 }
 
-async function fetchWithRetry(url: string, retries = 3, delayMs = 600): Promise<Response> {
+const lastUnclosedDroppedByTf = new Map<Timeframe, number>();
+let schedulerStatusProvider: (() => { enabled: boolean; nextRunAt: string | null }) | null = null;
+
+export function registerSchedulerStatusProvider(
+  fn: () => { enabled: boolean; nextRunAt: string | null }
+): void {
+  schedulerStatusProvider = fn;
+}
+
+export function hasAlpacaCredentials(): boolean {
+  return Boolean(process.env.ALPACA_API_KEY?.trim() && process.env.ALPACA_SECRET_KEY?.trim());
+}
+
+export function getActiveSourceLabels(): Record<string, string> {
+  return {
+    stock: hasAlpacaCredentials() ? 'Alpaca Market Data (Licensed)' : 'Yahoo Finance (Unofficial)',
+    commodity: 'Yahoo Finance (Unofficial)',
+    crypto: 'Binance Public REST (Yahoo fallback)',
+  };
+}
+
+/**
+ * Computes the expected latest closed bar string in UTC for honest freshness checks.
+ * Weekend-aware for equities and commodities.
+ */
+export function getExpectedClosedBar(
+  timeframe: Timeframe,
+  assetClass: 'stock' | 'commodity' | 'crypto' | 'any' = 'any',
+  nowMs = Date.now()
+): string {
+  const now = new Date(nowMs);
+  const utcDay = now.getUTCDay(); // 0=Sun, 6=Sat
+  const utcHour = now.getUTCHours();
+
+  if (timeframe === '1h') {
+    const closed = new Date(nowMs - 60 * 60 * 1000);
+    closed.setUTCMinutes(0, 0, 0);
+    return closed.toISOString().slice(0, 16).replace('T', ' ');
+  }
+  if (timeframe === '4h') {
+    const closed = new Date(nowMs - 4 * 60 * 60 * 1000);
+    const bucketHour = Math.floor(closed.getUTCHours() / 4) * 4;
+    closed.setUTCHours(bucketHour, 0, 0, 0);
+    return closed.toISOString().slice(0, 16).replace('T', ' ');
+  }
+  if (timeframe === '1wk') {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    // Most recent completed week starts Monday of last week
+    const diffToMonday = (d.getUTCDay() + 6) % 7;
+    d.setUTCDate(d.getUTCDate() - diffToMonday - 7);
+    return d.toISOString().slice(0, 10);
+  }
+
+  // Daily (1d): Crypto closes at 00:00 UTC daily; US stocks close around 21:00 UTC Mon-Fri
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (assetClass === 'crypto') {
+    d.setUTCDate(d.getUTCDate() - 1);
+    return d.toISOString().slice(0, 10);
+  }
+  // Equities/commodities: if weekday before 21:30 UTC, expect prior trading day
+  const beforeUsClose = utcHour < 21 || (utcHour === 21 && now.getUTCMinutes() < 30);
+  if (beforeUsClose || utcDay === 0 || utcDay === 6) {
+    d.setUTCDate(d.getUTCDate() - 1);
+  }
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) {
+    d.setUTCDate(d.getUTCDate() - 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Drops still-forming (unclosed) bars so signals are computed exclusively on completed candles.
+ */
+export function dropUnclosedBars(
+  bars: PriceBar[],
+  timeframe: Timeframe,
+  assetClass: string,
+  nowMs = Date.now()
+): { closedBars: PriceBar[]; dropped: number } {
+  if (bars.length <= 1) return { closedBars: bars, dropped: 0 };
+
+  const intervalMs =
+    timeframe === '1h'
+      ? 60 * 60 * 1000
+      : timeframe === '4h'
+      ? 4 * 60 * 60 * 1000
+      : timeframe === '1wk'
+      ? 7 * 24 * 60 * 60 * 1000
+      : 24 * 60 * 60 * 1000;
+
+  const now = new Date(nowMs);
+  const todayUtc = now.toISOString().slice(0, 10);
+  const utcHour = now.getUTCHours();
+  const isUsMarketPotentiallyOpen =
+    now.getUTCDay() >= 1 && now.getUTCDay() <= 5 && utcHour >= 13 && (utcHour < 21 || (utcHour === 21 && now.getUTCMinutes() < 15));
+
+  const closedBars = bars.filter((bar) => {
+    if (timeframe === '1h' || timeframe === '4h') {
+      const startMs = Date.parse(`${bar.date.replace(' ', 'T')}:00Z`);
+      if (Number.isNaN(startMs)) return true;
+      return startMs + intervalMs <= nowMs;
+    }
+    if (timeframe === '1wk') {
+      const startMs = Date.parse(`${bar.date.slice(0, 10)}T00:00:00Z`);
+      if (Number.isNaN(startMs)) return true;
+      return startMs + intervalMs <= nowMs;
+    }
+    // Daily bar
+    const dayStr = bar.date.slice(0, 10);
+    if (assetClass === 'crypto') {
+      return dayStr < todayUtc;
+    }
+    if (dayStr > todayUtc) return false;
+    if (dayStr === todayUtc && isUsMarketPotentiallyOpen) return false;
+    return true;
+  });
+
+  if (closedBars.length === 0) {
+    return { closedBars: bars, dropped: 0 };
+  }
+  return { closedBars, dropped: bars.length - closedBars.length };
+}
+
+async function fetchWithRetry(url: string, retries = 3, delayMs = 600, extraHeaders?: Record<string, string>): Promise<Response> {
   let lastError: unknown;
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
@@ -25,6 +151,7 @@ async function fetchWithRetry(url: string, retries = 3, delayMs = 600): Promise<
         headers: {
           'User-Agent': 'Mozilla/5.0 (compatible; MeridianSignalDesk/1.0)',
           Accept: 'application/json',
+          ...(extraHeaders ?? {}),
         },
         signal: AbortSignal.timeout(12000),
       });
@@ -49,6 +176,7 @@ function formatBarTimestamp(unixSeconds: number, timeframe: Timeframe): string {
 
 export class YahooFinanceSource implements DataSource {
   name = 'yahoo';
+  label = 'Yahoo Finance (Unofficial)';
 
   async fetchBars(asset: AssetRow, timeframe: Timeframe, rangeYears = 2): Promise<FetchResult> {
     const interval = timeframe === '1h' || timeframe === '4h' ? '1h' : timeframe === '1wk' ? '1wk' : '1d';
@@ -101,7 +229,7 @@ export class YahooFinanceSource implements DataSource {
     const adj = result.indicators.adjclose?.[0]?.adjclose ?? q.close ?? [];
 
     const bars: PriceBar[] = [];
-    const effectiveTf = interval === '1h' ? '1h' : timeframe;
+    const effectiveTf: Timeframe = interval === '1h' ? '1h' : timeframe;
     for (let i = 0; i < ts.length; i++) {
       const o = q.open?.[i];
       const h = q.high?.[i];
@@ -121,12 +249,77 @@ export class YahooFinanceSource implements DataSource {
         volume: Number(v),
       });
     }
-    return { bars, marketTime };
+
+    const { closedBars, dropped } = dropUnclosedBars(bars, effectiveTf, asset.asset_class);
+    const outBars = timeframe === '4h' ? aggregate1hTo4h(closedBars) : closedBars;
+    return { bars: outBars, marketTime, sourceLabel: this.label, unclosedDropped: dropped };
+  }
+}
+
+/**
+ * Optional licensed US equity feed via Alpaca Market Data API v2.
+ * Activated automatically when ALPACA_API_KEY and ALPACA_SECRET_KEY exist in server env.
+ * Cleanly falls back to YahooFinanceSource on unsupported symbols or errors.
+ */
+export class AlpacaEquitySource implements DataSource {
+  name = 'alpaca';
+  label = 'Alpaca Market Data (Licensed)';
+  private fallback = new YahooFinanceSource();
+
+  async fetchBars(asset: AssetRow, timeframe: Timeframe, rangeYears = 2): Promise<FetchResult> {
+    const apiKey = process.env.ALPACA_API_KEY?.trim();
+    const apiSecret = process.env.ALPACA_SECRET_KEY?.trim();
+    if (!apiKey || !apiSecret || asset.symbol.startsWith('^') || asset.symbol.includes('=')) {
+      return this.fallback.fetchBars(asset, timeframe, rangeYears);
+    }
+
+    const alpacaTf = timeframe === '1h' ? '1Hour' : timeframe === '4h' ? '4Hour' : timeframe === '1wk' ? '1Week' : '1Day';
+    const lookbackDays = timeframe === '1h' ? 60 : timeframe === '4h' ? 180 : Math.max(365, rangeYears * 365);
+    const startIso = new Date(Date.now() - lookbackDays * 24 * 60 * 60 * 1000).toISOString();
+    const feed = process.env.ALPACA_DATA_FEED?.trim() || 'iex';
+
+    try {
+      const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(asset.symbol)}/bars?timeframe=${alpacaTf}&start=${encodeURIComponent(startIso)}&limit=1000&adjustment=all&feed=${encodeURIComponent(feed)}`;
+      const res = await fetchWithRetry(url, 2, 400, {
+        'APCA-API-KEY-ID': apiKey,
+        'APCA-API-SECRET-KEY': apiSecret,
+      });
+      const payload = (await res.json()) as {
+        bars?: Array<{ t: string; o: number; h: number; l: number; c: number; v: number }>;
+      };
+      const rawBars = payload.bars ?? [];
+      if (rawBars.length === 0) throw new Error('Empty Alpaca bars');
+
+      const bars: PriceBar[] = rawBars.map((b) => ({
+        asset_id: asset.id,
+        date:
+          timeframe === '1d' || timeframe === '1wk'
+            ? b.t.slice(0, 10)
+            : b.t.slice(0, 16).replace('T', ' '),
+        open: Number(b.o),
+        high: Number(b.h),
+        low: Number(b.l),
+        close: Number(b.c),
+        adj_close: Number(b.c),
+        volume: Number(b.v),
+      }));
+
+      const { closedBars, dropped } = dropUnclosedBars(bars, timeframe, asset.asset_class);
+      return {
+        bars: closedBars,
+        marketTime: rawBars[rawBars.length - 1].t,
+        sourceLabel: `${this.label} · ${feed.toUpperCase()}`,
+        unclosedDropped: dropped,
+      };
+    } catch {
+      return this.fallback.fetchBars(asset, timeframe, rangeYears);
+    }
   }
 }
 
 export class BinanceCryptoSource implements DataSource {
   name = 'binance';
+  label = 'Binance Public REST';
   private fallback = new YahooFinanceSource();
 
   async fetchBars(asset: AssetRow, timeframe: Timeframe, rangeYears = 2): Promise<FetchResult> {
@@ -138,11 +331,19 @@ export class BinanceCryptoSource implements DataSource {
     try {
       const url = `https://api.binance.com/api/v3/klines?symbol=${pair}&interval=${binanceInterval}&limit=${limit}`;
       const res = await fetchWithRetry(url, 2, 400);
-      const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
+      const raw = (await res.json()) as Array<[number, string, string, string, string, string, number]>;
       if (!Array.isArray(raw) || raw.length === 0) {
         throw new Error('Empty Binance klines');
       }
-      const bars = raw.map((k) => ({
+      const nowMs = Date.now();
+      const closedRaw = raw.filter((k) => {
+        const closeTime = Number(k[6]);
+        return Number.isFinite(closeTime) ? closeTime <= nowMs : true;
+      });
+      const dropped = raw.length - closedRaw.length;
+      const effectiveRaw = closedRaw.length > 0 ? closedRaw : raw;
+
+      const bars = effectiveRaw.map((k) => ({
         asset_id: asset.id,
         date: formatBarTimestamp(Math.floor(k[0] / 1000), timeframe),
         open: Number(k[1]),
@@ -154,7 +355,9 @@ export class BinanceCryptoSource implements DataSource {
       }));
       return {
         bars,
-        marketTime: new Date(raw[raw.length - 1][0]).toISOString(),
+        marketTime: new Date(effectiveRaw[effectiveRaw.length - 1][0]).toISOString(),
+        sourceLabel: this.label,
+        unclosedDropped: dropped,
       };
     } catch {
       return this.fallback.fetchBars(asset, timeframe, rangeYears);
@@ -253,15 +456,19 @@ export async function ingestAssets(
 ): Promise<{
   processed: number;
   barsInserted: number;
+  unclosedDropped: number;
   errors: string[];
   warnings: string[];
 }> {
   const yahoo = new YahooFinanceSource();
+  const alpaca = new AlpacaEquitySource();
   const crypto = new BinanceCryptoSource();
+  const useAlpaca = hasAlpacaCredentials();
   const errors: string[] = [];
   const warnings: string[] = [];
   let processed = 0;
   let barsInserted = 0;
+  let unclosedDropped = 0;
   const fetchedAt = new Date().toISOString();
 
   const batchSize = 6;
@@ -269,10 +476,19 @@ export async function ingestAssets(
     const chunk = assets.slice(i, i + batchSize);
     const results = await Promise.allSettled(
       chunk.map(async (asset) => {
-        const source = asset.source === 'crypto' ? crypto : yahoo;
+        const source =
+          asset.source === 'crypto'
+            ? crypto
+            : useAlpaca && asset.asset_class === 'stock'
+            ? alpaca
+            : yahoo;
         // For 4h on Yahoo, fetch 1h bars and resample cleanly
         const fetchTf: Timeframe = timeframe === '4h' && source === yahoo ? '1h' : timeframe;
-        const { bars: raw, marketTime } = await source.fetchBars(asset, fetchTf, rangeYears);
+        const { bars: raw, marketTime, unclosedDropped: dropped = 0 } = await source.fetchBars(
+          asset,
+          fetchTf,
+          rangeYears
+        );
         const validation = validateBars(asset, raw, fetchTf);
         if (validation.validBars.length === 0) {
           throw new Error(`No valid bars after validation for ${asset.symbol}`);
@@ -306,7 +522,7 @@ export async function ingestAssets(
           upsertAssetFreshness(asset.id, timeframe, latest.date, marketTime, fetchedAt, targetBars.length);
         }
 
-        return { symbol: asset.symbol, count, warnings: validation.warnings };
+        return { symbol: asset.symbol, count, dropped, warnings: validation.warnings };
       })
     );
 
@@ -316,6 +532,7 @@ export async function ingestAssets(
       if (r.status === 'fulfilled') {
         processed++;
         barsInserted += r.value.count;
+        unclosedDropped += r.value.dropped;
         if (r.value.warnings.length > 0) {
           warnings.push(...r.value.warnings.slice(-2));
         }
@@ -325,7 +542,8 @@ export async function ingestAssets(
     }
   }
 
-  return { processed, barsInserted, errors, warnings };
+  lastUnclosedDroppedByTf.set(timeframe, unclosedDropped);
+  return { processed, barsInserted, unclosedDropped, errors, warnings };
 }
 
 export function getFreshnessSummary(timeframe: Timeframe): FreshnessSummary {
@@ -378,6 +596,7 @@ export function getFreshnessSummary(timeframe: Timeframe): FreshnessSummary {
     }
   }
 
+  const dataSources = getActiveSourceLabels();
   const byClass: FreshnessSummary['byClass'] = {};
   let latestBarOverall: string | null = null;
   let lastFetchedAt: string | null = null;
@@ -391,6 +610,7 @@ export function getFreshnessSummary(timeframe: Timeframe): FreshnessSummary {
       latestBarTime: null,
       latestMarketTime: null,
       lastFetchedAt: null,
+      sourceLabel: dataSources[r.asset_class] ?? 'Yahoo Finance (Unofficial)',
     };
     bucket.assetsCount++;
     if (!bucket.latestBarTime || r.last_bar_time > bucket.latestBarTime) bucket.latestBarTime = r.last_bar_time;
@@ -401,31 +621,45 @@ export function getFreshnessSummary(timeframe: Timeframe): FreshnessSummary {
     byClass[r.asset_class] = bucket;
   }
 
+  const expectedClosedBar = getExpectedClosedBar(timeframe, 'any');
+  const stockExpected = getExpectedClosedBar(timeframe, 'stock');
+  const stockLatest = byClass.stock?.latestBarTime ?? null;
+
   let status: FreshnessSummary['status'] = 'Stale';
   let statusReason = `No ingested ${timeframe} bars found yet.`;
 
-  if (lastFetchedAt) {
+  if (lastFetchedAt && latestBarOverall) {
     const ageMs = Date.now() - new Date(lastFetchedAt).getTime();
     const ageMin = Math.round(ageMs / 60000);
-    const maxCurrentMin = timeframe === '1h' || timeframe === '4h' ? 20 : 12 * 60;
-    const maxAgingMin = timeframe === '1h' || timeframe === '4h' ? 120 : 36 * 60;
+    const maxCurrentMin = timeframe === '1h' || timeframe === '4h' ? 45 : 18 * 60;
+    const maxAgingMin = timeframe === '1h' || timeframe === '4h' ? 180 : 48 * 60;
 
-    if (ageMin <= maxCurrentMin) {
+    // Also verify whether the latest closed bar actually caught up to the expected exchange close
+    const barIsLagging =
+      stockLatest != null &&
+      stockLatest.slice(0, timeframe === '1d' || timeframe === '1wk' ? 10 : 16) <
+        stockExpected.slice(0, timeframe === '1d' || timeframe === '1wk' ? 10 : 16);
+
+    const lagNote = barIsLagging ? ` · equities behind expected closed bar (${stockExpected})` : '';
+
+    if (ageMin <= maxCurrentMin && !barIsLagging) {
       status = 'Current';
       statusReason =
         ageMin < 1
-          ? `Synced just now (${latestBarOverall ?? ''}).`
-          : `Synced ${ageMin}m ago · latest bar ${latestBarOverall ?? ''}.`;
+          ? `Closed bars current through ${latestBarOverall} (synced just now).`
+          : `Closed bars current through ${latestBarOverall} · synced ${ageMin}m ago.`;
     } else if (ageMin <= maxAgingMin) {
       status = 'Aging';
       const hrs = Math.round(ageMin / 60);
-      statusReason = `Synced ${ageMin < 60 ? `${ageMin}m` : `${hrs}h`} ago · latest bar ${latestBarOverall ?? ''}.`;
+      statusReason = `Synced ${ageMin < 60 ? `${ageMin}m` : `${hrs}h`} ago · latest bar ${latestBarOverall}${lagNote}.`;
     } else {
       status = 'Stale';
       const hrs = Math.round(ageMin / 60);
-      statusReason = `Last synced ${hrs}h ago · refresh to pull latest candles.`;
+      statusReason = `Last synced ${hrs}h ago · latest bar ${latestBarOverall}${lagNote}.`;
     }
   }
+
+  const sched = schedulerStatusProvider?.() ?? { enabled: false, nextRunAt: null };
 
   return {
     timeframe,
@@ -433,6 +667,11 @@ export function getFreshnessSummary(timeframe: Timeframe): FreshnessSummary {
     statusReason,
     lastFetchedAt,
     latestBarOverall,
+    expectedClosedBar,
+    unclosedBarsDropped: lastUnclosedDroppedByTf.get(timeframe) ?? 0,
+    dataSources,
+    schedulerEnabled: sched.enabled,
+    nextScheduledCheckAt: sched.nextRunAt,
     byClass,
   };
 }

@@ -1,8 +1,50 @@
+import { getCostRate, getDailyCarryRate, resolveStopFill } from './backtest.ts';
 import { loadConfig } from './config.ts';
 import { getDb } from './db.ts';
 import { computeRiskLevels } from './risk.ts';
-import { getMarketRegime, scoreAssetRow } from './signals.ts';
-import type { AssetRow, ExitReason, IndicatorRow, PriceBar, SignalOutcomeRow } from './types.ts';
+import { scoreAssetRow } from './signals.ts';
+import type { AssetRow, ExitReason, IndicatorRow, PriceBar, RegimeStatus, SignalOutcomeRow } from './types.ts';
+
+function getHistoricalRegimeAtDate(dateStr: string): RegimeStatus {
+  const db = getDb();
+  const cfg = loadConfig();
+  const getAtDate = (symbol: string) =>
+    db
+      .prepare(
+        `SELECT p.close, i.sma_50, i.sma_200
+         FROM assets a
+         JOIN prices_daily p ON p.asset_id = a.id AND p.date <= ?
+         LEFT JOIN indicators_daily i ON i.asset_id = a.id AND i.date = p.date
+         WHERE a.symbol = ?
+         ORDER BY p.date DESC LIMIT 1`
+      )
+      .get(dateStr, symbol) as { close: number; sma_50: number | null; sma_200: number | null } | undefined;
+
+  const spx = getAtDate(cfg.universe.stocks_benchmark);
+  const btc = getAtDate(cfg.universe.crypto_benchmark);
+  const dxy = getAtDate(cfg.universe.commodities_benchmark);
+
+  const sp500Close = spx?.close ?? 0;
+  const sp500Sma200 = spx?.sma_200 ?? spx?.sma_50 ?? sp500Close;
+  const sp500Bullish = sp500Close > 0 && sp500Close >= sp500Sma200;
+
+  const btcClose = btc?.close ?? 0;
+  const btcSma200 = btc?.sma_200 ?? btc?.sma_50 ?? btcClose;
+  const btcBullish = btcClose > 0 && btcClose >= btcSma200;
+
+  const anchorLabel = spx?.sma_200 != null ? '200MA' : '50MA';
+  return {
+    sp500Close,
+    sp500Sma200,
+    sp500Bullish,
+    btcClose,
+    btcSma200,
+    btcBullish,
+    dxyClose: dxy?.close ?? 0,
+    dxySma50: dxy?.sma_50 ?? dxy?.close ?? 0,
+    summary: `${sp500Bullish ? `S&P 500 above ${anchorLabel} (Bullish)` : `S&P 500 below ${anchorLabel} (Caution)`} | ${btcBullish ? `BTC above ${anchorLabel}` : `BTC below ${anchorLabel}`}`,
+  };
+}
 
 export function seedRecentHistoricalSignalsIfNeeded(): void {
   const db = getDb();
@@ -10,7 +52,6 @@ export function seedRecentHistoricalSignalsIfNeeded(): void {
   const countRow = db.prepare('SELECT COUNT(DISTINCT date) as cnt FROM signals').get() as { cnt: number };
   if (countRow.cnt >= 8) return;
 
-  const regime = getMarketRegime();
   const assets = db
     .prepare("SELECT * FROM assets WHERE active = 1 AND asset_class != 'benchmark'")
     .all() as unknown as AssetRow[];
@@ -47,6 +88,8 @@ export function seedRecentHistoricalSignalsIfNeeded(): void {
   db.exec('BEGIN IMMEDIATE;');
   try {
     for (const dt of checkpoints) {
+      // Point-in-time historical regime (eliminates look-ahead bias from today's market regime)
+      const regime = getHistoricalRegimeAtDate(dt);
       const candidates: Array<{
         asset: AssetRow;
         close: number;
@@ -219,14 +262,14 @@ export function evaluateSignalOutcomes(): SignalOutcomeRow[] {
         if (b.low <= sig.stop_loss) {
           status = 'closed';
           exitReason = 'stop';
-          exitPrice = sig.stop_loss;
+          exitPrice = resolveStopFill('long', b.open, sig.stop_loss).fillPrice;
           holdingDays = i + 1;
           break;
         }
         if (b.high >= sig.take_profit) {
           status = 'closed';
           exitReason = 'target';
-          exitPrice = sig.take_profit;
+          exitPrice = Math.max(b.open, sig.take_profit);
           holdingDays = i + 1;
           break;
         }
@@ -234,14 +277,14 @@ export function evaluateSignalOutcomes(): SignalOutcomeRow[] {
         if (b.high >= sig.stop_loss) {
           status = 'closed';
           exitReason = 'stop';
-          exitPrice = sig.stop_loss;
+          exitPrice = resolveStopFill('short', b.open, sig.stop_loss).fillPrice;
           holdingDays = i + 1;
           break;
         }
         if (b.low <= sig.take_profit) {
           status = 'closed';
           exitReason = 'target';
-          exitPrice = sig.take_profit;
+          exitPrice = Math.min(b.open, sig.take_profit);
           holdingDays = i + 1;
           break;
         }
@@ -259,8 +302,12 @@ export function evaluateSignalOutcomes(): SignalOutcomeRow[] {
       sig.direction === 'long'
         ? (exitPrice - entryPrice) / entryPrice
         : (entryPrice - exitPrice) / entryPrice;
-    const returnPct = Number((rawRet * 100).toFixed(2));
-    const rMultiple = Number(((Math.abs(exitPrice - entryPrice) / stopDist) * (rawRet >= 0 ? 1 : -1)).toFixed(2));
+    // Deduct realistic round-trip slippage/commission and short borrow / funding carry
+    const fees = getCostRate(sig.asset_class, cfg, 'spot') * (status === 'closed' ? 2 : 1);
+    const carry = getDailyCarryRate(sig.asset_class, sig.direction, cfg, 'spot') * holdingDays;
+    const netRet = rawRet - fees - carry;
+    const returnPct = Number((netRet * 100).toFixed(2));
+    const rMultiple = Number(((netRet * entryPrice) / stopDist).toFixed(2));
 
     upsertOutcome.run(sig.id, today, status, exitReason, exitPrice, returnPct, holdingDays, rMultiple);
     results.push({

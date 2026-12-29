@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import { loadConfig } from './config.ts';
-import { getBarsForAsset, getDb } from './db.ts';
+import { getBarsForAsset, getDb, recordSignalAuditLog } from './db.ts';
 import { computeRiskLevels, filterByCorrelation } from './risk.ts';
 import type {
   AppConfig,
@@ -17,6 +18,82 @@ export interface ScoreBreakdown {
   direction: SignalDirection;
   finalScore: number;
   reasons: string[];
+}
+
+export function computeRuleHash(cfg: AppConfig): string {
+  const payload = JSON.stringify({
+    filters: cfg.filters,
+    regime: cfg.regime,
+    scoring_weights: cfg.scoring_weights,
+    scoring_thresholds: cfg.scoring_thresholds,
+    risk: cfg.risk,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 12);
+}
+
+/**
+ * Applies correlation filtering, per-class caps, bearish long caps, and total pick limits.
+ * Marks every candidate with `selected` and a clear `skipReason` instead of silently discarding them.
+ */
+export function applyPortfolioSelectionRules(
+  candidates: SignalRecord[],
+  diversifiedCandidates: SignalRecord[],
+  regime: RegimeStatus,
+  cfg: AppConfig
+): SignalRecord[] {
+  const diversifiedIds = new Set(diversifiedCandidates.map((s) => s.asset_id));
+  const selectedIds = new Set<number>();
+  const skipReasons = new Map<number, string>();
+  const classCounts: Record<string, number> = {};
+  let longCount = 0;
+
+  for (const sig of candidates) {
+    if (sig.direction === 'avoid') {
+      skipReasons.set(sig.asset_id, 'Below conviction floor or R:R minimum');
+      continue;
+    }
+    if (sig.score < cfg.filters.avoid_threshold) {
+      skipReasons.set(sig.asset_id, `Score below ${cfg.filters.avoid_threshold} threshold`);
+      continue;
+    }
+    if (!diversifiedIds.has(sig.asset_id)) {
+      skipReasons.set(
+        sig.asset_id,
+        `Too correlated (> ${cfg.risk.max_pair_correlation.toFixed(2)}) with higher-ranked pick`
+      );
+      continue;
+    }
+    if (selectedIds.size >= cfg.filters.max_picks_total) {
+      skipReasons.set(sig.asset_id, `Max portfolio picks (${cfg.filters.max_picks_total}) reached`);
+      continue;
+    }
+    const cCount = classCounts[sig.asset_class] ?? 0;
+    if (cCount >= cfg.filters.max_picks_per_class) {
+      skipReasons.set(
+        sig.asset_id,
+        `Max ${sig.asset_class} picks (${cfg.filters.max_picks_per_class}) reached`
+      );
+      continue;
+    }
+    const isBullish = sig.asset_class === 'crypto' ? regime.btcBullish : regime.sp500Bullish;
+    if (!isBullish && sig.direction === 'long' && longCount >= cfg.regime.bearish_max_long_picks) {
+      skipReasons.set(
+        sig.asset_id,
+        `Bearish regime cap (${cfg.regime.bearish_max_long_picks} longs max)`
+      );
+      continue;
+    }
+    selectedIds.add(sig.asset_id);
+    classCounts[sig.asset_class] = cCount + 1;
+    if (sig.direction === 'long') longCount++;
+  }
+
+  return candidates.map((s) => ({
+    ...s,
+    selected: selectedIds.has(s.asset_id),
+    skipReason: selectedIds.has(s.asset_id) ? null : skipReasons.get(s.asset_id) ?? 'Filtered out',
+    isClosedBar: true,
+  }));
 }
 
 export function getMarketRegime(timeframe: Timeframe = '1d'): RegimeStatus {
@@ -334,25 +411,28 @@ export function generateDailySignals(
     timeframe
   );
 
-  const selectedIds = new Set<number>();
-  const classCounts: Record<string, number> = {};
-  let longCount = 0;
+  const evaluatedCandidates = applyPortfolioSelectionRules(rawCandidates, diversified, regime, cfg);
 
-  for (const sig of diversified) {
-    if (selectedIds.size >= cfg.filters.max_picks_total) break;
-    const cCount = classCounts[sig.asset_class] ?? 0;
-    if (cCount >= cfg.filters.max_picks_per_class) continue;
-    const isBullish = sig.asset_class === 'crypto' ? regime.btcBullish : regime.sp500Bullish;
-    if (!isBullish && sig.direction === 'long' && longCount >= cfg.regime.bearish_max_long_picks) {
-      continue;
+  // Add honest risk/asset-class nuance flags without inflating scores
+  for (const s of evaluatedCandidates) {
+    const atrPct = s.close > 0 ? Math.abs(s.close - s.stop_loss) / s.close / Math.max(0.5, cfg.risk.stop_atr_multiplier) : 0;
+    if (atrPct >= 0.05) {
+      s.reasons = [...s.reasons, `High volatility (${(atrPct * 100).toFixed(1)}% ATR/price)`];
     }
-    selectedIds.add(sig.asset_id);
-    classCounts[sig.asset_class] = cCount + 1;
-    if (sig.direction === 'long') longCount++;
   }
 
+  const ruleHash = computeRuleHash(cfg);
+
   if (timeframe === '1d') {
-    const upsertStmt = db.prepare(`
+    // Freeze historical signal dates (INSERT OR IGNORE for older dates) so track record stays honest on rule edits.
+    const insertIgnoreStmt = db.prepare(`
+      INSERT OR IGNORE INTO signals (
+        date, asset_id, direction, long_score, short_score, score, close,
+        entry_low, entry_high, stop_loss, take_profit, risk_reward, position_pct,
+        reasons_json, regime
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const upsertCurrentStmt = db.prepare(`
       INSERT INTO signals (
         date, asset_id, direction, long_score, short_score, score, close,
         entry_low, entry_high, stop_loss, take_profit, risk_reward, position_pct,
@@ -376,8 +456,9 @@ export function generateDailySignals(
 
     db.exec('BEGIN IMMEDIATE;');
     try {
-      for (const s of rawCandidates) {
-        upsertStmt.run(
+      for (const s of evaluatedCandidates) {
+        const stmt = s.date >= latestGlobalDate ? upsertCurrentStmt : insertIgnoreStmt;
+        stmt.run(
           s.date, s.asset_id, s.direction, s.long_score, s.short_score, s.score, s.close,
           s.entry_low, s.entry_high, s.stop_loss, s.take_profit, s.risk_reward, s.position_pct,
           JSON.stringify(s.reasons), s.regime
@@ -413,7 +494,7 @@ export function generateDailySignals(
 
     db.exec('BEGIN IMMEDIATE;');
     try {
-      for (const s of rawCandidates) {
+      for (const s of evaluatedCandidates) {
         upsertTfStmt.run(
           timeframe, s.date, s.asset_id, s.direction, s.long_score, s.short_score, s.score, s.close,
           s.entry_low, s.entry_high, s.stop_loss, s.take_profit, s.risk_reward, s.position_pct,
@@ -427,8 +508,26 @@ export function generateDailySignals(
     }
   }
 
+  // Record append-only immutable snapshot for auditability
+  recordSignalAuditLog(
+    timeframe,
+    latestGlobalDate,
+    ruleHash,
+    evaluatedCandidates.map((s) => ({
+      symbol: s.symbol,
+      direction: s.direction,
+      score: s.score,
+      selected: Boolean(s.selected),
+      skipReason: s.skipReason,
+      close: s.close,
+      stop_loss: s.stop_loss,
+      take_profit: s.take_profit,
+      regime: s.regime,
+    }))
+  );
+
   return {
-    signals: rawCandidates,
+    signals: evaluatedCandidates,
     regime,
     asOfDate: latestGlobalDate,
   };

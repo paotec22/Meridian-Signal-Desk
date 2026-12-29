@@ -25,6 +25,8 @@ export function loadConfig(): AppConfig {
     backtest: {
       ...parsed.backtest,
       crypto_futures_cost_bps: parsed.backtest?.crypto_futures_cost_bps ?? 5,
+      short_borrow_bps_per_day: parsed.backtest?.short_borrow_bps_per_day ?? 1.2,
+      crypto_funding_bps_per_day: parsed.backtest?.crypto_funding_bps_per_day ?? 3.0,
     },
     crypto_futures: {
       ...DEFAULT_CRYPTO_FUTURES,

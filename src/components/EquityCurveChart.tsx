@@ -6,20 +6,41 @@ interface Point {
   benchmarkEquity: number;
 }
 
-export function EquityCurveChart({ data }: { data: Point[] }) {
+interface Props {
+  data: Point[];
+  startingCapital?: number;
+}
+
+export function EquityCurveChart({ data, startingCapital }: Props) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (data.length < 2) {
     return (
       <div className="h-64 flex items-center justify-center text-sm text-slate-500">
-        Insufficient data to plot equity curve.
+        Not enough price bars in this window to draw a chart yet. Try a longer window or add another trade.
       </div>
     );
   }
 
+  const useDollars = startingCapital != null && startingCapital > 0;
+  const scale = useDollars ? startingCapital / 100 : 1;
+  const fmtVal = (base100Val: number) => {
+    const scaled = base100Val * scale;
+    if (useDollars) {
+      return `$${scaled.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+    }
+    return scaled.toFixed(2);
+  };
+  const fmtAxisVal = (scaledVal: number) => {
+    if (useDollars) {
+      return `$${Math.round(scaledVal).toLocaleString()}`;
+    }
+    return scaledVal.toFixed(0);
+  };
+
   const width = 820;
   const height = 250;
-  const padL = 48;
+  const padL = useDollars ? 60 : 48;
   const padR = 16;
   const padT = 16;
   const padB = 28;
@@ -29,10 +50,10 @@ export function EquityCurveChart({ data }: { data: Point[] }) {
   let minV = Infinity;
   let maxV = -Infinity;
   for (const p of data) {
-    minV = Math.min(minV, p.strategyEquity, p.benchmarkEquity);
-    maxV = Math.max(maxV, p.strategyEquity, p.benchmarkEquity);
+    minV = Math.min(minV, p.strategyEquity * scale, p.benchmarkEquity * scale);
+    maxV = Math.max(maxV, p.strategyEquity * scale, p.benchmarkEquity * scale);
   }
-  const padSpan = Math.max(maxV - minV, 2) * 0.08;
+  const padSpan = Math.max(maxV - minV, 2 * scale) * 0.08;
   minV -= padSpan;
   maxV += padSpan;
 
@@ -40,10 +61,10 @@ export function EquityCurveChart({ data }: { data: Point[] }) {
   const yFor = (v: number) => padT + ((maxV - v) / (maxV - minV)) * plotH;
 
   const stratPath = data
-    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${xFor(i).toFixed(1)} ${yFor(p.strategyEquity).toFixed(1)}`)
+    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${xFor(i).toFixed(1)} ${yFor(p.strategyEquity * scale).toFixed(1)}`)
     .join(' ');
   const benchPath = data
-    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${xFor(i).toFixed(1)} ${yFor(p.benchmarkEquity).toFixed(1)}`)
+    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${xFor(i).toFixed(1)} ${yFor(p.benchmarkEquity * scale).toFixed(1)}`)
     .join(' ');
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minV + t * (maxV - minV));
@@ -55,15 +76,16 @@ export function EquityCurveChart({ data }: { data: Point[] }) {
         <div className="flex items-center gap-4 font-mono tabular-nums">
           <span className="text-slate-500 dark:text-slate-400">{active.date}</span>
           <span className="text-blue-700 dark:text-blue-400 font-medium">
-            Strategy: {active.strategyEquity.toFixed(2)}
+            Your Basket: {fmtVal(active.strategyEquity)}
           </span>
           <span className="text-slate-600 dark:text-slate-300">
-            S&amp;P 500 Benchmark: {active.benchmarkEquity.toFixed(2)}
+            S&amp;P 500 Market: {fmtVal(active.benchmarkEquity)}
           </span>
         </div>
         <div className="flex items-center gap-4 text-slate-500 dark:text-slate-400">
           <span className="flex items-center gap-1.5">
-            <span className="inline-block w-3 h-0.5 bg-blue-600" /> Strategy (Base 100)
+            <span className="inline-block w-3 h-0.5 bg-blue-600" />{' '}
+            {useDollars ? `Your Picks ($${startingCapital!.toLocaleString()} start)` : 'Strategy (Base 100)'}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="inline-block w-3 h-0.5 bg-slate-400" /> S&amp;P 500 Buy &amp; Hold
@@ -98,7 +120,7 @@ export function EquityCurveChart({ data }: { data: Point[] }) {
               textAnchor="end"
               className="fill-slate-500 dark:fill-slate-400 text-[10px] font-mono tabular-nums"
             >
-              {v.toFixed(0)}
+              {fmtAxisVal(v)}
             </text>
           </g>
         ))}
@@ -116,8 +138,8 @@ export function EquityCurveChart({ data }: { data: Point[] }) {
               className="stroke-slate-400 dark:stroke-slate-500"
               strokeDasharray="2 2"
             />
-            <circle cx={xFor(hoverIdx)} cy={yFor(active.strategyEquity)} r="3.5" fill="#1D4ED8" />
-            <circle cx={xFor(hoverIdx)} cy={yFor(active.benchmarkEquity)} r="3" fill="#94A3B8" />
+            <circle cx={xFor(hoverIdx)} cy={yFor(active.strategyEquity * scale)} r="3.5" fill="#1D4ED8" />
+            <circle cx={xFor(hoverIdx)} cy={yFor(active.benchmarkEquity * scale)} r="3" fill="#94A3B8" />
           </g>
         )}
 
@@ -131,3 +153,4 @@ export function EquityCurveChart({ data }: { data: Point[] }) {
     </div>
   );
 }
+

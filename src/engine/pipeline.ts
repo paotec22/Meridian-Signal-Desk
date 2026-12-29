@@ -1,17 +1,32 @@
 import crypto from 'node:crypto';
 import { getDb } from './db.ts';
 import { recomputeAllIndicators } from './indicators.ts';
-import { ingestAssets } from './ingestion.ts';
+import { getFreshnessSummary, ingestAssets, registerSchedulerStatusProvider } from './ingestion.ts';
 import { evaluateSignalOutcomes } from './outcomes.ts';
+import { evaluateOpenPaperAlerts } from './portfolio.ts';
+import { sendTelegramDigest } from './reporting.ts';
 import { generateDailySignals } from './signals.ts';
 import { getActiveAssets, syncUniverse } from './universe.ts';
 import type { PipelineRunRow, Timeframe } from './types.ts';
 
 let pipelineRunning = false;
+let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+let nextScheduledCheckAt: string | null = null;
+let lastAlertFingerprint = '';
+const SCHEDULER_INTERVAL_MS = 15 * 60 * 1000;
 
 export function isPipelineRunning(): boolean {
   return pipelineRunning;
 }
+
+export function getSchedulerStatus(): { enabled: boolean; nextRunAt: string | null } {
+  return {
+    enabled: schedulerTimer != null,
+    nextRunAt: nextScheduledCheckAt,
+  };
+}
+
+registerSchedulerStatusProvider(getSchedulerStatus);
 
 export async function runDailyPipeline(
   rangeYears = 2,
@@ -96,5 +111,46 @@ export async function ensureInitialDataReady(): Promise<void> {
   syncUniverse();
   if (!hasTimeframeData('1d')) {
     await runDailyPipeline(2, '1d');
+  }
+}
+
+async function runScheduledCheck(): Promise<void> {
+  nextScheduledCheckAt = new Date(Date.now() + SCHEDULER_INTERVAL_MS).toISOString();
+  if (pipelineRunning) return;
+  try {
+    const freshness = getFreshnessSummary('1d');
+    if (freshness.status === 'Stale') {
+      await runDailyPipeline(2, '1d');
+    }
+    const alerts = await evaluateOpenPaperAlerts();
+    if (alerts.length > 0) {
+      const fingerprint = alerts.map((a) => `${a.id}:${a.message}`).sort().join('|');
+      if (fingerprint !== lastAlertFingerprint && process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+        lastAlertFingerprint = fingerprint;
+        const msg = ['Meridian Desk — Position Alerts', ...alerts.map((a) => `• [${a.severity.toUpperCase()}] ${a.message}`)].join('\n');
+        await sendTelegramDigest(msg);
+      }
+    }
+  } catch (err) {
+    console.warn('Scheduled check skipped:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+export function startBackgroundScheduler(): void {
+  if (schedulerTimer != null) return;
+  nextScheduledCheckAt = new Date(Date.now() + SCHEDULER_INTERVAL_MS).toISOString();
+  schedulerTimer = setInterval(() => {
+    runScheduledCheck().catch(() => {});
+  }, SCHEDULER_INTERVAL_MS);
+  if (typeof schedulerTimer.unref === 'function') {
+    schedulerTimer.unref();
+  }
+}
+
+export function stopBackgroundScheduler(): void {
+  if (schedulerTimer != null) {
+    clearInterval(schedulerTimer);
+    schedulerTimer = null;
+    nextScheduledCheckAt = null;
   }
 }
